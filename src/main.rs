@@ -3,7 +3,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 mod config;
-use config::life::Life;
+mod expr;
+use config::life::{Domain, Life};
+use expr::types::check_life;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -13,33 +15,43 @@ fn main() -> ExitCode {
             check(Path::new(path))
         }
         _ => {
-            eprintln!("lifeplan {}\nusage: lifeplan check [life.yaml]", env!("CARGO_PKG_VERSION"));
+            eprintln!("collab-asst {}\nusage: collab_asst check [life.yaml]", env!("CARGO_PKG_VERSION"));
             ExitCode::from(2)
         }
     }
 }
 
 fn check(path: &Path) -> ExitCode {
-    match Life::load(path) {
-        Ok(loaded) => {
-            println!(
-                "ok: {} domains, {} arcs, {} people",
-                config::life::Domain::ALL.len(),
-                loaded.life.arcs.len(),
-                loaded.people.len()
-            );
-            if !loaded.tbds.is_empty() {
-                println!("{} settings still TBD", loaded.tbds.len());
-                for t in &loaded.tbds {
-                    println!(" - {t}");
-                }
-            }
-            ExitCode::SUCCESS
-        }
+    let loaded = match Life::load(path) {
+        Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("error: {e}");
-            ExitCode::FAILURE
+            return ExitCode::FAILURE;
+        }
+    };
+    let exprs = match check_life(&loaded.life) {
+        Ok(exprs) => exprs,
+        Err(errs) => {
+            eprintln!("error: {} problem(s) in expressions:", errs.len());
+            for e in &errs {
+                eprintln!("{}", e.render());
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "ok: {} domains, {} arcs, {} people, {} expressions",
+        Domain::ALL.len(),
+        loaded.life.arcs.len(),
+        loaded.people.len(),
+        exprs.len(),
+    );
+    if !loaded.tbds.is_empty() {
+        println!("{} settings still TBD:", loaded.tbds.len());
+        for t in &loaded.tbds {
+            println!("  - {t}");
         }
     }
+    ExitCode::SUCCESS
 }
 
