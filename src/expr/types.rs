@@ -1,4 +1,37 @@
-//! Type checker. Rest TBD.
+//! Type checker. Decides whether a parsed expression means anything
+//! and what its return type should be.
+//!
+//! # Types
+//!
+//! | Type | Definition | Examples |
+//! | --- | --- | --- |
+//! | `Time` | a point in time | `07:30`, `first_commitment` |
+//! | `Duration` | some length of time | `8h`, `target` |
+//! | `Range` | a `{min,max}` pair of durations | `prep`, `commute(mode)` |
+//! | `Mode` | a travel mode | `mode`, `bike`, `walk`, `drive` |
+//!
+//! # Expected Result Types
+//!
+//! | Expression Type | Result Type | Reason |
+//! | --- | --- | --- |
+//! | `Time + Duration` | `Time` | will result in some later point in time |
+//! | `Duration + Time` | `Time` | same, addition is commutative |
+//! | `Time - Duration` | `Time` | will result in some earlier point in time |
+//! | `Time - Time` | `Duration` | gap between points in time is a number of minutes |
+//! | `Duration +/- Duration` | `Duration` | sum/difference of minutes is minutes |
+//! | `Range.min/.max` | `Duration` | one end of the range is a duration |
+//! | `commute(Mode)` | `Range` | that mode's range of possible travel times |
+//!
+//! Every other expression type will result in an error, i.e. `Time + Time`,
+//! `Duration - Time`, math on a `Range` without specifying `min` or `max`,
+//! math on a `Mode`.
+//!
+//! # Keyword Definitions
+//!
+//! Keywords can be defined by expressions or raw values, i.e. `wake_at = first_commitment - prep.max - commute(Mode).max`.
+//! [`check_definitions`] orders each keyword so each definition is checked AFTER the keywords that comprise it.
+//! It checks for keyword existence/spelling, cycles (`wake_at` in `bedtime`'s definition, and then `bedtime`
+//! also being in `wake_at`'s definition), and expected vs actual result type.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -28,6 +61,7 @@ impl fmt::Display for Type {
     }
 }
 
+/// What a keyword means
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Symbol {
     Value(Type),
@@ -52,6 +86,7 @@ impl fmt::Display for Symbol {
     }
 }
 
+/// Set of keywords available for use in expressions
 #[derive(Debug, Clone, Default)]
 pub struct Env {
     symbols: HashMap<String, Symbol>,
@@ -62,6 +97,7 @@ impl Env {
         Self::default()
     }
 
+    /// Either inserts new keyword into `Env` or return its existing definition.
     pub fn define(&mut self, name: impl Into<String>, sym: Symbol) -> Option<Symbol> {
         self.symbols.insert(name.into(), sym)
     }
@@ -81,7 +117,7 @@ impl Env {
     /// | `target` | `sleep.target` |
     /// | each commute mode | some `Mode` constant |
     ///
-    /// Defined names are added by [`check_definitions`].
+    /// Defined names are auto-added by [`check_definitions`].
     pub fn from_life(life: &Life) -> Self {
         let mut env = Env::new();
         for mode in life.logistics.commute.modes.keys() {
@@ -132,7 +168,7 @@ pub enum TypeErrorKind {
     ArgType { name: String, index: usize, expected: Type, found: Type },
 }
 
-/// Extra guidance for the operand combinations
+/// Extra guidance on operand mistakes
 fn hint(op: BinOp, lhs: Type, rhs: Type) -> &'static str {
     match (op, lhs, rhs) {
         (BinOp::Add, Type::Time, Type::Time) => " (adding two times is meaningless)",
@@ -143,6 +179,7 @@ fn hint(op: BinOp, lhs: Type, rhs: Type) -> &'static str {
 }
 
 /// Type of `e` in `env` or the first error found
+/// (which would be the first error in the innermost expression).
 pub fn check(e: &ExprAST, env: &Env) -> Result<Type, TypeError> {
     let err = |kind| TypeError { kind, span: e.span.clone() };
     match &e.kind {
@@ -293,7 +330,7 @@ impl DefError {
 pub fn check_definitions(defs: &[Def], env: &mut Env) -> Result<Vec<Checked>, Vec<DefError>> {
     let mut errors = Vec::new();
     let mk = |d: &Def, kind| DefError { path: d.path.to_owned(), src: d.src.to_owned(), kind };
-
+    // Unique names not already in `Env`
     let mut by_name: HashMap<&str, usize> = HashMap::new();
     for (i,d) in defs.iter().enumerate() {
         if let Some(n) = d.name {
@@ -316,6 +353,7 @@ pub fn check_definitions(defs: &[Def], env: &mut Env) -> Result<Vec<Checked>, Ve
         }
     }
 
+    // Edges of syntax dependency graph
     let deps: Vec<Vec<(usize, Span)>> = asts
         .iter()
         .map(|a| {
@@ -332,6 +370,7 @@ pub fn check_definitions(defs: &[Def], env: &mut Env) -> Result<Vec<Checked>, Ve
         })
         .collect();
 
+    // For cycle detection: DFS order 
     let order = match topo_order(&deps) {
         Ok(order) => order,
         Err(cycle) => {
@@ -342,6 +381,8 @@ pub fn check_definitions(defs: &[Def], env: &mut Env) -> Result<Vec<Checked>, Ve
         }
     };
 
+    // Inside-out check, so innermost dependency will produce error;
+    // its parents' errors are omitted for redundancy.
     let mut failed = vec![false; defs.len()];
     let mut checked: Vec<Option<Checked>> = vec![None; defs.len()];
     for i in order {
@@ -380,7 +421,7 @@ pub fn check_definitions(defs: &[Def], env: &mut Env) -> Result<Vec<Checked>, Ve
     }
 }
 
-/// Every expression field mapped to its correct type
+/// Every expression field from `data/life.yaml` mapped to its correct result type
 pub fn life_defs(life: &Life) -> Vec<Def<'_>> {
     vec![
         Def { path: "sleep.wake_at", name: Some("wake_at"), src: &life.sleep.wake_at.0, expect: Type::Time },
@@ -400,7 +441,7 @@ pub fn check_life(life: &Life) -> Result<Vec<Checked>, Vec<DefError>> {
     check_definitions(&life_defs(life), &mut env)
 }
 
-/// Calls `f` for every name the expression refers to
+/// Calls `f` for every name the expression `e` refers to
 fn collect_names(e: &ExprAST, f: &mut impl FnMut(&str, &Span)) {
     match &e.kind {
         ExprKind::Var(n) => f(n, &e.span),
